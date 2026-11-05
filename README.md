@@ -38,6 +38,9 @@ python -m supportdates.eolcheck PATH...                 # dates for what a proje
 python -m supportdates.evidencepack product.json --sbom SBOM_OR_SPDX_DIR --data data --out pack/
                                                         # support-period evidence pack (report, CSV, proofs)
 python -m supportdates.mcp --data data                  # minimal MCP server for coding agents
+python -m supportdates.fixes --data data --site site    # edge appliances: minimum fixed build per branch (CISA KEV,
+                                                        # vendor CSAF/advisories, the vendor's own CVE records),
+                                                        # fixes later declared incomplete -> site/edge-fixes.html + .csv
 make test                                               # unit tests
 ```
 

@@ -331,7 +331,7 @@ SITE_CONFIG = {"alerts_form_action": "ALERTS_FORM_ACTION", "checkout_pro": "CHEC
                "checkout_team": "CHECKOUT_TEAM_URL", "privacy_url": "https://asknau.com/en/privacy-policy/",
                "imprint_url": "https://asknau.com/en/legal-notice/",
                "services_contact": "info@asknau.com", "checkout_fact_sheet": "CHECKOUT_FACT_SHEET_URL",
-               "checkout_bms_watch": "CHECKOUT_BMS_WATCH_URL",
+               "checkout_bms_watch": "CHECKOUT_BMS_WATCH_URL", "checkout_edge_alerts": "CHECKOUT_EDGE_ALERTS_URL",
                "services_url": "https://asknau.com/en/services/#embedded-linux-lifecycle-and-cra-readiness",
                "sample_report_url": "https://asknau.com/en/services/cra-sample-report/",
                "method_url": "https://asknau.com/en/tech-blog/2026/10/29/published-eol-dates-move/",
@@ -602,7 +602,7 @@ body{{background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,sans-serif;ma
 a{{color:var(--acc)}}table{{border-collapse:collapse;width:100%}}td,th{{border-bottom:1px solid var(--line);padding:6px 8px;text-align:left}}
 th{{color:var(--mut)}}.wrap{{overflow-x:auto}}</style></head><body>
 <h1>Embedded Support Dates</h1>
-<p><a href="changes.xml">RSS feed of changes</a></p>
+<p><a href="changes.xml">RSS feed of changes</a>{" · <a href='edge-fixes.html'>Exploited edge CVEs: fixed builds per branch</a>" if (Path(args.out) / "edge-fixes.html").exists() else ""}</p>
 <p style="color:var(--mut)">Snapshot {snaps[-1].stem}. End-of-support dates as published by each project (official) or computed from its
 published support policy (derived), with the source link. Facts only, no assessments. History: {len(snaps)} snapshot(s).</p>
 {alerts_section(SITE_CONFIG)}
@@ -636,7 +636,8 @@ products the dates refer to. <a href="{html.escape(SITE_CONFIG['imprint_url'])}"
     pages = item_pages(recs, events, SITE_CONFIG)
     for name, text in pages.items():
         (out / name).write_text(text)
-    (out / "sitemap.xml").write_text(sitemap_xml(["index.html", "bms.html", *pages], SITE_URL))
+    extra = ["edge-fixes.html"] if (out / "edge-fixes.html").exists() else []
+    (out / "sitemap.xml").write_text(sitemap_xml(["index.html", "bms.html", *extra, *pages], SITE_URL))
     (out / "robots.txt").write_text(f"User-agent: *\nAllow: /\nSitemap: {SITE_URL}sitemap.xml\n")
     if FAVICON.exists():
         (out / "favicon.svg").write_bytes(FAVICON.read_bytes())

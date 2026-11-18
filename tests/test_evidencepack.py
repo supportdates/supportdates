@@ -6,7 +6,7 @@ from pathlib import Path
 
 from supportdates.eolcheck import installed_recipes, scan, shipped_entries
 from supportdates.evidencepack import (Fact, coverage, dataset_facts, history, later_lines, months_to, name, render,
-                                       tracked_since)
+                                       tracked_since, update_summary)
 from supportdates.sources import Record
 
 KERNEL = Record("Linux kernel LTS", "6.6", "2023-10-29", "2027-12", "official", "https://www.kernel.org/category/releases.html",
@@ -94,6 +94,23 @@ class EvidencePackTest(unittest.TestCase):
         self.assertIn("## 5. Reading notes", text)
         self.assertIn("openssl ts -verify -in proof/2026-10-29.digicert.tsr", text)
 
+
+    def test_update_summary_counts_gaps_including_time_since_last(self):
+        item = {"updates": ["2025-11-26", "2024-11-19", "2025-07-08"]}
+        self.assertEqual(update_summary(item, date(2026, 11, 5)),
+                         {"last": "2025-11-26", "in_12_months": 1, "longest_gap": 344, "since_last": 344})
+        self.assertEqual(update_summary({"updates": []}, date(2026, 11, 5))["last"], "")
+
+    def test_render_numbers_the_update_history_section(self):
+        product = {"product": "p", "placed_on_market": "2027-01", "declared_support_end": "2032-01", "notes": ["n"],
+                   "update_history": [{"what": "kernel", "component": "linux-toradex", "line": "6.6.y", "source": "u",
+                                       "checked": "2026-11-05", "updates": ["2026-11-02"], "evidence": "e"}]}
+        proof = {"day": "d", "snapshot_sha256": "0" * 64, "snapshot_name": "s", "manifest_name": "m", "tokens": []}
+        text = render(product, [], [], {}, [], [], proof, date(2026, 11, 5))
+        self.assertIn("## 5. Security-updates history of key components (CRA recital 34)", text)
+        self.assertIn("| 2026-11-02 (3 days ago) | 1 | 3 days |", text)
+        self.assertIn("## 6. Reading notes", text)
+        self.assertIn("## 7. Proof", text)
 
 if __name__ == "__main__":
     unittest.main()

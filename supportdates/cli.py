@@ -171,6 +171,8 @@ def collect_all(keep=lambda sha, data: None) -> tuple[list[src.Record], dict[str
     # note (v1.3, knowledge-center.solaredge.com) sits behind a bot challenge, which we don't circumvent.
     take_pdf("pdf:tridium-n5-faq", src.TRIDIUM_N5_FAQ_URL, src.parse_tridium_n5_faq, "-raw")
     take_pdf("pdf:nuvoton-plp", src.NUVOTON_PLP_URL, src.parse_nuvoton_plp)
+    take_pdf("pdf:amd-xcn23009", src.AMD_XCN23009_URL, src.parse_amd_pdn)
+    take_pdf("pdf:digi-240826-10", src.DIGI_RABBIT_SBC_URL, src.parse_digi_eol_notice, "-raw")
     try:
         for branch in src.freertos_lts_branches(json.loads(fetch(src.FREERTOS_BRANCHES_URL))):
             take(f"freertos-{branch}", src.FREERTOS_README_URL.format(branch=branch),
@@ -327,7 +329,7 @@ def public_only(items: list) -> list:
 
 
 # Site settings: placeholders are replaced when the site is configured.
-SITE_CONFIG = {"alerts_form_action": "ALERTS_FORM_ACTION", "checkout_pro": "CHECKOUT_PRO_URL",
+SITE_CONFIG = {"alerts_form_action": "signup.php", "checkout_pro": "CHECKOUT_PRO_URL",
                "checkout_team": "CHECKOUT_TEAM_URL", "privacy_url": "https://asknau.com/en/privacy-policy/",
                "imprint_url": "https://asknau.com/en/legal-notice/",
                "services_contact": "info@asknau.com", "checkout_fact_sheet": "CHECKOUT_FACT_SHEET_URL",
@@ -336,10 +338,42 @@ SITE_CONFIG = {"alerts_form_action": "ALERTS_FORM_ACTION", "checkout_pro": "CHEC
                "sample_report_url": "https://asknau.com/en/services/cra-sample-report/",
                "method_url": "https://asknau.com/en/tech-blog/2026/10/29/published-eol-dates-move/",
                "repo_url": "https://github.com/supportdates/supportdates", "api_contact": "supportdates@asknau.com"}
+INDEX_DESCRIPTION = ("Published support and end-of-life dates of embedded platforms (SoMs, SoCs, BSPs, RTOS, SDKs), "
+                     "archived daily with sources, timestamped proofs and a dated change log.")
+BMS_DESCRIPTION = ("Published end-of-support dates for Tridium Niagara, Johnson Controls Metasys and Ignition, "
+                   "with sources and a dated change log.")
 BMS_COMPONENTS = ("Tridium Niagara", "Johnson Controls EOS", "Ignition")
 SITE_URL = "https://supportdates.com/"
 FAVICON = Path(__file__).resolve().parent.parent / "brand" / "avatar.svg"
 ICON_LINK = "<link rel=icon href=favicon.svg type='image/svg+xml'>"
+SOCIAL_IMAGE = Path(__file__).resolve().parent.parent / "brand" / "avatar.png"   # 512x512, published as social.png
+VERIFY_DIR = Path(__file__).resolve().parent.parent / "brand" / "verify"   # search-console ownership files, as issued
+STATIC_PAGES_DIR = Path(__file__).resolve().parent.parent / "brand" / "pages"   # hand-written pages (e.g. kernel method), copied as-is
+VERIFY_NAME = re.compile(r"google[0-9a-f]{8,32}\.html")
+INDEXNOW_NAME = re.compile(r"[0-9a-f]{32}\.txt")   # IndexNow key file: <key>.txt holding exactly the key
+
+
+def is_indexnow_key(path: Path) -> bool:
+    return bool(INDEXNOW_NAME.fullmatch(path.name)) and path.read_text(errors="replace").strip() == path.stem
+
+
+def verification_files(folder: Path) -> dict[str, bytes]:
+    """Site-ownership files to publish at the site root, unchanged: Google's googleXXXX.html and the IndexNow key."""
+    if not folder.is_dir():
+        return {}
+    return {p.name: p.read_bytes() for p in sorted(folder.iterdir())
+            if p.is_file() and (VERIFY_NAME.fullmatch(p.name) or is_indexnow_key(p))}
+
+
+def og_meta(title: str, description: str, page: str = "") -> str:
+    """Open Graph + Twitter tags, so link previews (LinkedIn, Slack, X, Mastodon) show a title, text and image."""
+    t, d, u = html.escape(title, quote=True), html.escape(description, quote=True), html.escape(SITE_URL + page)
+    return (f'<meta property="og:type" content="website"><meta property="og:site_name" content="supportdates.com">'
+            f'<meta property="og:title" content="{t}"><meta property="og:description" content="{d}">'
+            f'<meta property="og:url" content="{u}"><meta property="og:image" content="{SITE_URL}social.png">'
+            f'<meta property="og:image:width" content="512"><meta property="og:image:height" content="512">'
+            f'<meta name="twitter:card" content="summary"><meta name="twitter:title" content="{t}">'
+            f'<meta name="twitter:description" content="{d}">')
 DATA_LICENCE = ('Data: <a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>, attribution "supportdates.com" '
                 '(current dates and full history; <a href="LICENSE-DATA.txt">details</a>).')
 HEADERS = """/api/*
@@ -379,19 +413,16 @@ def configured(value: str) -> bool:
 
 
 def services_section(cfg: dict) -> str:
-    """F1+ offer (bridge to recurring revenue), kept apart from the facts-only data. Prices live only on asknau.com,
-    so the two sites can't disagree. Advisory wording only: no conformity, certification or 'compliant' claims.
-    Left out until a contact address is configured."""
+    """Pointer to the maintainer's freelance availability, kept apart from the facts-only data. No service offers,
+    prices or promises (the priced services were dropped on 2026-11-12). Left out until a contact address is
+    configured."""
     if not configured(cfg["services_contact"]):
         return ""
-    e = {k: html.escape(v) for k, v in cfg.items()}
-    sample = (f' · <a href="{e["sample_report_url"]}">sample report</a>'
-              if configured(cfg["sample_report_url"]) else "")
-    return f"""<h2>Need this for your own product?</h2>
-<p>The dataset stays facts only. Separately, its maintainer offers fixed-price, async, remote services for embedded Linux
-makers: a CRA readiness pre-assessment from your firmware image, a BSP end-of-life assessment, and a vulnerability triage
-retainer. Advisory, not a conformity assessment. <a href="{e['services_url']}">Details and prices</a>{sample} ·
-<a href="mailto:{e['services_contact']}">email</a>.</p>"""
+    contact = html.escape(cfg["services_contact"])
+    return f"""<h2>Who is behind this?</h2>
+<p>The dataset stays facts only. It is built and maintained by János Naumann, a freelance software engineer
+(Python backends, embedded and FPGA development). Available for remote freelance projects:
+<a href="https://asknau.com/en/about/">profile</a> · <a href="mailto:{contact}">email</a>.</p>"""
 
 
 def about_line(cfg: dict) -> str:
@@ -428,7 +459,7 @@ watch list for your customers' sites and a monthly change report with sources; e
 <a href="{e['checkout_bms_watch']}">Join</a>.</p>"""
     return f"""<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>
 <title>Building Automation Support Dates</title>{ICON_LINK}
-<meta name=description content="Published end-of-support dates for Tridium Niagara, Johnson Controls Metasys and Ignition, with sources and a dated change log."><style>
+<meta name=description content="{BMS_DESCRIPTION}">{og_meta("Building Automation Support Dates", BMS_DESCRIPTION, "bms.html")}<style>
 :root{{--bg:#fff;--fg:#1b1f24;--line:#d9dee4;--acc:#0b6bcb}}
 @media (prefers-color-scheme:dark){{:root:not([data-theme=light]){{--bg:#111418;--fg:#e6e9ed;--line:#2b323a;--acc:#5aa9ff}}}}
 body{{background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,sans-serif;max-width:980px;margin:0 auto;padding:16px}}
@@ -443,6 +474,50 @@ availability for December 2026; JACE-8000 ordering closed in Europe on 2025-12-3
 so every date here links its source.</p>
 <div class=wrap><table><tr><th>Source</th><th>Line</th><th>End</th><th>Kind</th><th>Source</th></tr>{rows}</table></div>
 {offers}<p style="color:var(--mut)">{DATA_LICENCE}</p></body></html>"""
+
+
+# Sign-up backend for the fake-door forms (netcup webhosting runs PHP). One JSON line per sign-up in
+# httpdocs/private/signups.php (open_basedir allows only httpdocs and tmp). The file starts with a PHP exit, so a web
+# request gets a 404, never the content; .htaccess denies the folder too; sd-publish excludes private/ from
+# rsync --delete. No IP address is stored. Read with: tail -n +2 private/signups.php
+SIGNUP_PHP = r"""<?php
+// supportdates.com sign-ups (generated by supportdates.cli; edit the Python source, not this file)
+header('Content-Type: text/html; charset=utf-8');
+header('X-Robots-Tag: noindex');
+function page($title, $text, $code = 200) {
+    http_response_code($code);
+    echo "<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
+       . "<title>$title</title><style>body{font:15px/1.5 system-ui,sans-serif;max-width:640px;margin:0 auto;padding:16px}</style>"
+       . "</head><body><h1>$title</h1><p>$text</p><p><a href='/'>supportdates.com</a></p></body></html>";
+    exit;
+}
+if ($_SERVER['REQUEST_METHOD'] !== 'POST') page('Sign-up', 'Use the form on the page you came from.', 405);
+$f = fn($k, $n) => mb_substr(trim((string)($_POST[$k] ?? '')), 0, $n);
+if ($f('website', 200) !== '') page('Thanks', 'You are on the list.');            // honeypot: pretend success
+$email = $f('email', 254);
+if (!filter_var($email, FILTER_VALIDATE_EMAIL) || empty($_POST['consent']))
+    page('Not saved', 'Please go back and enter a valid email address and tick the box.', 400);
+$list = preg_replace('/[^a-z0-9-]/', '', $f('list', 40)) ?: 'unknown';
+$watch = $f('watch', 2000);
+$dir = __DIR__ . '/private';
+if (!is_dir($dir)) @mkdir($dir, 0700);
+if (!file_exists("$dir/.htaccess")) @file_put_contents("$dir/.htaccess", "Require all denied\n");
+// spam rules (no captcha, no third party): a watch list names parts, never links; the form is only posted from this site
+$spam = preg_match('~https?://|www\.|<a\s|\[url|href=~i', $watch) === 1;
+$from = parse_url((string)($_SERVER['HTTP_ORIGIN'] ?? ($_SERVER['HTTP_REFERER'] ?? '')), PHP_URL_HOST);
+if (is_string($from) && $from !== '' && preg_match('~(^|\.)supportdates\.com$~i', $from) !== 1) $spam = true;
+if ($spam) {                                                       // count the day only, store nothing personal; pretend success
+    @file_put_contents("$dir/dropped.log", gmdate('Y-m-d') . "\n", FILE_APPEND | LOCK_EX);
+    page('Thanks', 'You are on the list.');
+}
+$row = json_encode(['time' => gmdate('c'), 'list' => $list, 'page' => $f('page', 200),
+                    'email' => $email, 'watch' => $watch], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+$file = "$dir/signups.php";
+if (!file_exists($file)) @file_put_contents($file, "<?php http_response_code(404); exit; ?>\n", LOCK_EX);
+if (@file_put_contents($file, $row . "\n", FILE_APPEND | LOCK_EX) === false)
+    page('Not saved', 'Sorry, saving failed. Please email info@asknau.com instead.', 500);
+page('Thanks', 'You are on the list. We will email you when it starts, about this only.');
+"""
 
 
 def alerts_section(cfg: dict) -> str:
@@ -467,11 +542,13 @@ of your list's history (<a href="{e['checkout_team']}">join</a>).</p>"""
 <p>Support dates and module longevity change: some get extended, some get cut. Alerts are <strong>in preparation</strong>;
 leave your list and we email you when they start.</p>
 <form method=post action="{e['alerts_form_action']}" style="border:1px solid var(--line);padding:12px;border-radius:8px">
+<input type=hidden name=list value="supportdates">
+<label style="position:absolute;left:-9999px">Leave this empty <input name=website tabindex=-1 autocomplete=off></label>
 <label>Email<br><input type=email name=email required style="width:100%"></label><br>
 <label>Components, modules or BSP lines to watch (one per line, e.g. "DART-MX8M-PLUS", "Zephyr 3.7 LTS")<br>
 <textarea name=watch rows=4 style="width:100%"></textarea></label><br>
 <label><input type=checkbox name=consent required> Email me about this list only; unsubscribe any time
-(<a href="{e['privacy_url']}">privacy</a>).</label><br><button type=submit>Join the free weekly digest</button></form>
+(<a href="{e['privacy_url']}">privacy</a>).</label><br><button type=submit>Notify me</button></form>
 {plans}<p>{api.strip()}</p>"""
 
 
@@ -538,9 +615,11 @@ def item_pages(recs: list, events: list[dict], cfg: dict) -> dict[str, str]:
                         + (f" (<a href='{html.escape(e['snapshot'])}'>archived page</a>)" if e.get("snapshot") else "")
                         + "</li>" for e in hist) or "<li>No change recorded since tracking started.</li>"
         title = f"{r.component} {r.line}: end of support / longevity"
-        pages[f"{slug(r.component, r.line)}.html"] = f"""<!doctype html><html lang=en><head><meta charset=utf-8>
+        desc = f'{r.component} {r.line}: published end of support {r.eol or "not announced"}, with source and dated change history.'
+        name = f"{slug(r.component, r.line)}.html"
+        pages[name] = f"""<!doctype html><html lang=en><head><meta charset=utf-8>
 <meta name=viewport content='width=device-width,initial-scale=1'><title>{html.escape(title)}</title>{ICON_LINK}
-<meta name=description content="{html.escape(f'{r.component} {r.line}: published end of support {r.eol or "not announced"}, with source and dated change history.')}">
+<meta name=description content="{html.escape(desc)}">{og_meta(title, desc, name)}
 <style>body{{font:15px/1.5 system-ui,sans-serif;max-width:760px;margin:0 auto;padding:16px}}</style></head><body>
 <p><a href="index.html">All components</a></p><h1>{html.escape(r.component)} {html.escape(r.line)}</h1>
 <p><strong>End of support / longevity:</strong> {html.escape(r.eol or "not announced")} ({html.escape(r.kind)}).
@@ -595,7 +674,7 @@ def cmd_site(args) -> int:
                  for e in reversed(moved)) or "<li>No archive-derived history.</li>"
     page = f"""<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>
 <title>Embedded Support Dates</title>{ICON_LINK}
-<meta name=description content="Published support and end-of-life dates of embedded platforms (SoMs, SoCs, BSPs, RTOS, SDKs), archived daily with sources, timestamped proofs and a dated change log."><style>
+<meta name=description content="{INDEX_DESCRIPTION}">{og_meta("Embedded Support Dates", INDEX_DESCRIPTION)}<style>
 :root{{--bg:#fff;--fg:#1b1f24;--mut:#5b6470;--line:#d9dee4;--acc:#0b6bcb}}
 @media (prefers-color-scheme:dark){{:root:not([data-theme=light]){{--bg:#111418;--fg:#e6e9ed;--mut:#9aa4af;--line:#2b323a;--acc:#5aa9ff}}}}
 body{{background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,sans-serif;max-width:980px;margin:0 auto;padding:16px}}
@@ -637,10 +716,20 @@ products the dates refer to. <a href="{html.escape(SITE_CONFIG['imprint_url'])}"
     for name, text in pages.items():
         (out / name).write_text(text)
     extra = ["edge-fixes.html"] if (out / "edge-fixes.html").exists() else []
+    extra += sorted(p.name for p in out.glob("cve-*-fixed-builds.html"))   # written by supportdates.fixes
+    if STATIC_PAGES_DIR.is_dir():                       # republished daily, like the verification files
+        for src in sorted(STATIC_PAGES_DIR.glob("*.html")):
+            (out / src.name).write_bytes(src.read_bytes())
+            extra.append(src.name)
+    (out / "signup.php").write_text(SIGNUP_PHP)
     (out / "sitemap.xml").write_text(sitemap_xml(["index.html", "bms.html", *extra, *pages], SITE_URL))
     (out / "robots.txt").write_text(f"User-agent: *\nAllow: /\nSitemap: {SITE_URL}sitemap.xml\n")
     if FAVICON.exists():
         (out / "favicon.svg").write_bytes(FAVICON.read_bytes())
+    if SOCIAL_IMAGE.exists():
+        (out / "social.png").write_bytes(SOCIAL_IMAGE.read_bytes())
+    for name, data in verification_files(VERIFY_DIR).items():   # republished daily: sd-publish runs rsync --delete
+        (out / name).write_bytes(data)
     print(f"wrote {len(pages)} item pages")
     print(f"wrote {out / 'index.html'} ({len(recs)} records, {len(changes)} changes)")
     return 0

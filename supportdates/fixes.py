@@ -23,7 +23,7 @@ from pathlib import Path
 import csv
 import io
 
-from .cli import DATA_LICENCE, ICON_LINK, SITE_CONFIG, configured, fetch_retry
+from .cli import DATA_LICENCE, ICON_LINK, SITE_CONFIG, configured, fetch_retry, og_meta
 
 MIKROTIK_ADVISORIES = ["https://mikrotik.com/supportsec/september-2026-vulnerability"]
 PALOALTO_JSON = "https://security.paloaltonetworks.com/json/"
@@ -151,6 +151,20 @@ def parse_fortinet_csaf(doc: str, source: str) -> list[Fix]:
     return [out[k] for k in sorted(out)]
 
 
+def fortiguard_advisories(cve_doc: str) -> list[str]:
+    """FortiGuard advisory pages referenced by a CVE JSON 5 record (deduplicated, in record order)."""
+    refs = json.loads(cve_doc).get("containers", {}).get("cna", {}).get("references", [])
+    return list(dict.fromkeys(r["url"] for r in refs
+                              if re.fullmatch(r"https://(?:www\.)?fortiguard\.(?:fortinet\.)?com/psirt/FG-IR-\d+-\d+",
+                                              r.get("url", ""))))
+
+
+def csaf_link(page: str) -> str | None:
+    """The advisory's CSAF JSON link on a FortiGuard PSIRT page."""
+    m = re.search(r"https://filestore\.fortinet\.com/fortiguard/psirt/csaf_[\w.\-]+\.json", page)
+    return m.group(0) if m else None
+
+
 def kev_cves(kev_json: str, vendors: dict[str, str], since: str = KEV_SINCE) -> list[tuple[str, str]]:
     """(vendor, CVE) for KEV entries of the given vendorProjects added on or after `since`."""
     return sorted({(vendors[v["vendorProject"]], v["cveID"]) for v in json.loads(kev_json)["vulnerabilities"]
@@ -220,8 +234,20 @@ def diff(old: list[Fix], new: list[Fix]) -> list[dict]:
     """Events between two snapshots. 'fix superseded' = the minimum fixed build moved up (the earlier fix is no
     longer enough); 'fix declared incomplete' = the vendor started naming superseded builds."""
     key = lambda f: (f.vendor, f.cve, f.branch)            # noqa: E731
+    # a CVE we now read from a different source document is our change, not the vendor's: one event, no per-branch
+    # 'added'/'removed'/'status changed' that would look like the vendor moved its fix that day
+    src_a, src_b = {}, {}
+    for f in old:
+        src_a.setdefault(f.cve, set()).add(f.advisory)
+    for f in new:
+        src_b.setdefault(f.cve, set()).add(f.advisory)
+    switched = {c for c in src_a.keys() & src_b.keys() if src_a[c] != src_b[c]
+                and not (src_a[c] & src_b[c])}
+    out = [{"change": "source changed", "vendor": next(f.vendor for f in new if f.cve == c), "cve": c, "branch": "",
+            "old": ", ".join(sorted(src_a[c])), "new": ", ".join(sorted(src_b[c]))} for c in sorted(switched)]
+    old = [f for f in old if f.cve not in switched]
+    new = [f for f in new if f.cve not in switched]
     a, b = {key(f): f for f in old}, {key(f): f for f in new}
-    out = []
     for k in sorted(b.keys() - a.keys()):
         out.append({"change": "added", "vendor": k[0], "cve": k[1], "branch": k[2], "fixed_in": b[k].fixed_in,
                     "status": b[k].status})
@@ -280,7 +306,153 @@ def _fix_cell(f: Fix) -> str:
         text = f"announced: {e(f.fixed_in)} <span class=warn>(not yet released)</span>"
     else:
         text = f"<span class=mut>{e(f.status)}{(': ' + e(f.fixed_in)) if f.fixed_in else ''}</span>"
-    return f"<li>{e(f.branch)}: {text} (<a href='{e(f.advisory)}'>source</a>)</li>"
+    return f"<li>{e(f.branch)}: {text} (<a href='{e(_readable(f.advisory))}'>source</a>)</li>"
+
+
+def _readable(url: str) -> str:
+    """Link people to the CVE record page, not the raw JSON 5 API document we parse (same content)."""
+    m = re.fullmatch(r"https://cveawg\.mitre\.org/api/cve/(CVE-\d+-\d+)", url)
+    return f"https://www.cve.org/CVERecord?id={m.group(1)}" if m else url
+
+
+def _branches(fixes: list[Fix]) -> str:
+    """'FortiOS 7.0, 7.2; FortiProxy 7.4' instead of one line per branch."""
+    by: dict[str, list[str]] = {}
+    for f in fixes:
+        product, _, ver = f.branch.rpartition(" ")
+        if not product or not re.match(r"[Rr]?\d", ver):
+            product, ver = f.branch, ""
+        by.setdefault(product, []).append(ver)
+    return "; ".join(f"{p} {', '.join(v for v in vs if v)}".strip() for p, vs in by.items())
+
+
+def _fix_list(fixes: list[Fix]) -> str:
+    """Fix lines that answer 'which build do I need'; branches without that answer are summarised in one line each
+    ('no fixed build stated' from CVE records that list affected versions only, and 'not affected')."""
+    e = html.escape
+    nofix = [f for f in fixes if f.status == "no fixed build stated"]
+    clean = [f for f in fixes if f.status == "not affected"]
+    rows = [_fix_cell(f) for f in fixes if f not in nofix and f not in clean]
+    if nofix:
+        src = _readable(nofix[0].advisory)
+        example = nofix[0].evidence.replace("CNA record: ", "")
+        rows.append(f"<li class=mut>No fixed build stated for {e(_branches(nofix))}: the vendor's CVE record lists "
+                    f"affected versions only (e.g. {e(example)}). Check the vendor advisory linked from the "
+                    f"<a href='{e(src)}'>CVE record</a>.</li>")
+    if clean:
+        rows.append(f"<li class=mut>Not affected: {e(_branches(clean))} "
+                    f"(<a href='{e(_readable(clean[0].advisory))}'>source</a>)</li>")
+    return "<ul>" + "".join(rows) + "</ul>"
+
+
+def has_cve_page(row: dict) -> bool:
+    """Pages only where they answer the search: at least one branch with a fixed build the vendor names."""
+    return any(f.status == "fixed" for f in row["fixes"])
+
+
+def _event_text(x: dict) -> str:
+    """One change-log entry as HTML. A source switch is our change, so it is worded as such, not as a vendor change."""
+    e = html.escape
+    if x["change"] == "source changed":
+        url = x["new"].split(", ")[0]
+        label = "the CVE record" if "cveawg.mitre.org" in url else "the vendor's advisory document"
+        return f"now read from <a href='{e(url)}'>{label}</a> (our source change, not a vendor change)"
+    return (f"{e(x['branch'])}: {e(x['change'])} {e(str(x.get('old', '')))} → "
+            f"{e(str(x.get('new', x.get('fixed_in', ''))))}")
+
+
+def cve_page_name(cve: str) -> str:
+    """One page per exploited CVE with branch data: people search for 'CVE-2026-12345 fixed version'."""
+    return f"{cve.lower()}-fixed-builds.html"
+
+
+def edge_offer(cfg: dict, page: str) -> str:
+    """Fleet-alerts fake door: checkout link once configured, a sign-up form once the form backend is live,
+    otherwise a mailto. Measures interest; the fixed-build data stays free."""
+    e = html.escape
+    out = []
+    if configured(cfg.get("checkout_edge_alerts", "")):
+        out.append(f"<p><strong>Fleet alerts, €49/month</strong> (founding price): upload your list of appliance models and "
+                   f"versions; get an email when a fix you rely on is superseded, a branch loses its fix, or a new exploited "
+                   f"CVE hits it. <a href='{e(cfg['checkout_edge_alerts'])}'>Reserve a founding place</a>.</p>")
+    if configured(cfg.get("alerts_form_action", "")):
+        lead = "" if out else ("<p><strong>Fleet alerts</strong> (planned, €49/month): an email when a fix your appliances "
+                               "rely on is superseded, a branch loses its fix, or a new exploited CVE hits them.</p>")
+        out.append(f"""{lead}<form method=post action="{e(cfg['alerts_form_action'])}" class=signup>
+<input type=hidden name=list value="edge-fixes"><input type=hidden name=page value="{e(page)}">
+<label class=hp>Leave this empty <input name=website tabindex=-1 autocomplete=off></label>
+<label>Email<br><input type=email name=email required></label>
+<label>Appliances and versions you run (optional, e.g. "FortiGate 7.4.8", "PAN-OS 11.1")<br>
+<textarea name=watch rows=3></textarea></label>
+<label><input type=checkbox name=consent required> Email me when fleet alerts start, about this only; unsubscribe any time
+(<a href="{e(cfg.get('privacy_url', ''))}">privacy</a>).</label>
+<button type=submit>Notify me</button></form>""")
+    if not out:
+        out.append(f"<p><strong>Fleet alerts</strong> (planned, €49/month): an email when a fix your appliances rely on is "
+                   f"superseded or a branch loses its fix. In preparation; interested? "
+                   f"<a href='mailto:{e(cfg.get('services_contact', ''))}?subject=Edge%20fix%20alerts'>tell us</a>.</p>")
+    return "\n".join(out)
+
+
+EDGE_STYLE = """:root{--bg:#fff;--fg:#1b1f24;--mut:#5b6470;--line:#d9dee4;--acc:#0b6bcb;--warn:#a15c00}
+@media (prefers-color-scheme:dark){:root:not([data-theme=light]){--bg:#111418;--fg:#e6e9ed;--mut:#9aa4af;--line:#2b323a;--acc:#5aa9ff;--warn:#f0a24a}}
+body{background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,sans-serif;max-width:980px;margin:0 auto;padding:16px}
+a{color:var(--acc)}table{border-collapse:collapse;width:100%}td,th{border-bottom:1px solid var(--line);padding:6px 8px;text-align:left;vertical-align:top}
+th,.mut{color:var(--mut)}.warn{color:var(--warn)}ul{margin:0;padding-left:18px}.wrap{overflow-x:auto}
+.signup{border:1px solid var(--line);padding:12px;border-radius:8px;display:grid;gap:8px;max-width:560px}
+.signup input[type=email],.signup textarea{width:100%;box-sizing:border-box}.hp{position:absolute;left:-9999px}"""
+
+
+def related_rows(row: dict, pages: list[dict], limit: int = 8) -> list[dict]:
+    """Other CVE pages of the same vendor, newest KEV entry first: links between pages that answer related searches."""
+    same = [r for r in pages if r["vendorProject"] == row["vendorProject"] and r["cve"] != row["cve"]]
+    return sorted(same, key=lambda r: (r["dateAdded"], r["cve"]), reverse=True)[:limit]
+
+
+def related_html(row: dict, related: list[dict]) -> str:
+    e = html.escape
+    if not related:
+        return ""
+    items = "".join(f"<li><a href='{cve_page_name(r['cve'])}'>{e(r['cve'])}</a> ({e(r['product'])}, in KEV since "
+                    f"{e(r['dateAdded'])})</li>" for r in related)
+    return f"<h2>Other exploited {e(row['vendorProject'])} CVEs</h2><ul>{items}</ul>"
+
+
+def cve_page(row: dict, day: str, events: list[dict], cfg: dict = SITE_CONFIG, related: list[dict] = ()) -> str:
+    """Static page for one exploited edge CVE: minimum fixed build per branch, superseded fixes, dated changes."""
+    e = html.escape
+    cve, vendor, product = row["cve"], row["vendorProject"], row["product"]
+    fixes = row["fixes"]
+    title = f"{cve} ({vendor} {product}): fixed builds per branch"
+    fixed = [f for f in fixes if f.status == "fixed"]
+    desc = (f"{cve}, exploited ({vendor} {product}, CISA KEV since {row['dateAdded']}): minimum fixed build per "
+            f"release branch as the vendor states it" + (f", e.g. {fixed[0].branch}: {fixed[0].fixed_in}" if fixed else "")
+            + ". Sourced, archived daily.")
+    sup = [f for f in fixes if f.superseded]
+    sup_html = ("<h2>Fixes the vendor later declared incomplete</h2><ul>" + "".join(
+        f"<li>{e(f.branch)}: {e(f.superseded)} → <strong>{e(f.fixed_in)}</strong> (<a href='{e(f.advisory)}'>advisory</a>)</li>"
+        for f in sup) + "</ul>") if sup else ""
+    ev = "".join(f"<li>{e(x['day'])}: {_event_text(x)}</li>" for x in reversed(events) if x.get("cve") == cve) \
+        or "<li>No change recorded since tracking started.</li>"
+    published = sorted({f.published for f in fixes if f.published})
+    name = cve_page_name(cve)
+    return f"""<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>
+<title>{e(title)}</title>{ICON_LINK}
+<meta name=description content="{e(desc)}">{og_meta(title, desc, name)}<style>{EDGE_STYLE}</style></head><body>
+<p><a href="edge-fixes.html">All exploited edge CVEs</a></p>
+<h1>{e(cve)}: fixed builds per branch</h1>
+<p>{e(vendor)} {e(product)}. Added to the <a href="https://www.cisa.gov/known-exploited-vulnerabilities-catalog">CISA KEV
+catalog</a> on {e(row['dateAdded'])}{(", advisory published " + e(", ".join(published))) if published else ""}.
+<a href="https://www.cve.org/CVERecord?id={e(cve)}">CVE record</a>.</p>
+<h2>Minimum fixed build per branch</h2>{_fix_list(fixes)}
+<p class=mut>As the vendor states it, snapshot {e(day)}. "Patched" is only true for the build the vendor names on your
+branch; check the advisory before acting.</p>
+{sup_html}<h2>Change history</h2><ul>{ev}</ul>
+{edge_offer(cfg, name)}
+{related_html(row, list(related))}
+<p class=mut>Facts with sources only; no recommendations or exposure statements. Vendor and product names identify the
+products the facts refer to. <a href="{e(cfg.get('imprint_url', ''))}">Imprint</a> ·
+<a href="{e(cfg.get('privacy_url', ''))}">Privacy</a></p><p class=mut>{DATA_LICENCE}</p></body></html>"""
 
 
 def edge_page(day: str, records: list[Fix], kev: dict[str, dict], events: list[dict], cfg: dict = SITE_CONFIG) -> str:
@@ -295,34 +467,23 @@ def edge_page(day: str, records: list[Fix], kev: dict[str, dict], events: list[d
     body = []
     for r in rows:
         if r["fixes"]:
-            cell = "<ul>" + "".join(_fix_cell(f) for f in r["fixes"]) + "</ul>"
+            cell = _fix_list(r["fixes"])
         elif r["covered"]:
             cell = "<span class=mut>no branch data in the vendor's machine-readable sources yet</span>"
         else:
             cell = "<span class=mut>vendor not covered yet</span>"
-        body.append(f"<tr><td>{e(r['dateAdded'])}</td><td><a href='https://www.cve.org/CVERecord?id={e(r['cve'])}'>{e(r['cve'])}</a></td>"
+        link = (f"<a href='{cve_page_name(r['cve'])}'>{e(r['cve'])}</a>" if has_cve_page(r)
+                else f"<a href='https://www.cve.org/CVERecord?id={e(r['cve'])}'>{e(r['cve'])}</a>")
+        body.append(f"<tr><td>{e(r['dateAdded'])}</td><td>{link}</td>"
                     f"<td>{e(r['vendorProject'])}<br><span class=mut>{e(r['product'])}</span></td><td>{cell}</td></tr>")
     sup = "".join(f"<li>{e(f.vendor)} {e(f.cve)}, {e(f.branch)}: {e(f.superseded)} → <strong>{e(f.fixed_in)}</strong> "
                   f"(<a href='{e(f.advisory)}'>advisory</a>)</li>" for f in superseded) or "<li>None recorded yet.</li>"
-    ev = "".join(f"<li>{e(x['day'])}: {e(x['vendor'])} {e(x['cve'])} {e(x['branch'])}: {e(x['change'])} "
-                 f"{e(str(x.get('old', '')))} → {e(str(x.get('new', x.get('fixed_in', ''))))}</li>" for x in reversed(events[-50:])) \
+    ev = "".join(f"<li>{e(x['day'])}: {e(x['vendor'])} {e(x['cve'])} {_event_text(x)}</li>" for x in reversed(events[-50:])) \
         or "<li>No changes recorded yet: the history starts with the first daily snapshot.</li>"
-    if configured(cfg.get("checkout_edge_alerts", "")):
-        offer = (f"<p><strong>Fleet alerts, €49/month</strong> (founding price): upload your list of appliance models and "
-                 f"versions; get an email when a fix you rely on is superseded, a branch loses its fix, or a new exploited "
-                 f"CVE hits it. <a href='{e(cfg['checkout_edge_alerts'])}'>Reserve a founding place</a>.</p>")
-    else:
-        offer = (f"<p><strong>Fleet alerts</strong> (planned, €49/month): an email when a fix your appliances rely on is "
-                 f"superseded or a branch loses its fix. In preparation; interested? "
-                 f"<a href='mailto:{e(cfg.get('services_contact', ''))}?subject=Edge%20fix%20alerts'>tell us</a>.</p>")
+    offer = edge_offer(cfg, "edge-fixes.html")
     return f"""<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>
 <title>Exploited edge CVEs: fixed builds per branch</title>{ICON_LINK}
-<meta name=description content="Minimum fixed build per release branch for edge-appliance CVEs in CISA KEV, with fixes the vendor later declared incomplete. Sourced, archived daily."><style>
-:root{{--bg:#fff;--fg:#1b1f24;--mut:#5b6470;--line:#d9dee4;--acc:#0b6bcb;--warn:#a15c00}}
-@media (prefers-color-scheme:dark){{:root:not([data-theme=light]){{--bg:#111418;--fg:#e6e9ed;--mut:#9aa4af;--line:#2b323a;--acc:#5aa9ff;--warn:#f0a24a}}}}
-body{{background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,sans-serif;max-width:980px;margin:0 auto;padding:16px}}
-a{{color:var(--acc)}}table{{border-collapse:collapse;width:100%}}td,th{{border-bottom:1px solid var(--line);padding:6px 8px;text-align:left;vertical-align:top}}
-th,.mut{{color:var(--mut)}}.warn{{color:var(--warn)}}ul{{margin:0;padding-left:18px}}.wrap{{overflow-x:auto}}</style></head><body>
+<meta name=description content="{EDGE_DESCRIPTION}">{og_meta("Exploited edge CVEs: fixed builds per branch", EDGE_DESCRIPTION, "edge-fixes.html")}<style>{EDGE_STYLE}</style></head><body>
 <h1>Exploited edge CVEs: fixed builds per branch</h1>
 <p class=mut>Snapshot {e(day)}. CVEs of edge-appliance vendors in the <a href="https://www.cisa.gov/known-exploited-vulnerabilities-catalog">CISA KEV catalog</a>
 added since {KEV_SINCE}: {len(rows)} CVEs, {len(covered)} from vendors we read, {len(with_fix)} with branch data.
@@ -385,17 +546,48 @@ def collect(fetch=fetch_retry, pause=time.sleep) -> tuple[list[Fix], dict[str, s
             doc = fetch(url)
             sha = hashlib.sha256(doc.encode()).hexdigest()
             hashes[url], raw[sha] = sha, doc.encode()
-            records.extend(parse_cve_record(doc, vendor, url))
+            got = parse_cve_record(doc, vendor, url)
+            if vendor == "Fortinet" and not any(f.status == "fixed" for f in got):
+                got = fortinet_from_advisory(doc, cve, fetch, pause, hashes, raw, errors) or got
+            records.extend(got)
         except Exception as exc:  # noqa: BLE001
             errors.append(f"{url}: {exc}")
     return records, hashes, raw, errors, kev
+
+
+def fortinet_from_advisory(cve_doc: str, cve: str, fetch, pause, hashes: dict, raw: dict, errors: list) -> list[Fix]:
+    """Fortinet CNA records often list only affected ranges. Their advisory page links the advisory's CSAF
+    document, which states the fixed build per branch: follow CVE record -> FortiGuard page -> CSAF."""
+    out: list[Fix] = []
+    for page_url in fortiguard_advisories(cve_doc):
+        try:
+            pause(0.3)
+            csaf = csaf_link(fetch(page_url))
+            if not csaf:
+                errors.append(f"{page_url}: no CSAF link")
+                continue
+            pause(0.3)
+            doc = fetch(csaf)
+            sha = hashlib.sha256(doc.encode()).hexdigest()
+            hashes[csaf], raw[sha] = sha, doc.encode()
+            out += [f for f in parse_fortinet_csaf(doc, csaf) if f.cve == cve]
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"{page_url}: {exc}")
+    return out
 
 
 def write_site(out: Path, day: str, records: list[Fix], kev: dict[str, dict], events: list[dict]) -> None:
     out.mkdir(parents=True, exist_ok=True)
     (out / "edge-fixes.html").write_text(edge_page(day, records, kev, events))
     (out / "edge-fixes.csv").write_text(records_csv(records))
-    print(f"wrote {out / 'edge-fixes.html'} and edge-fixes.csv")
+    pages = [r for r in edge_rows(records, kev) if has_cve_page(r)]
+    for r in pages:
+        (out / cve_page_name(r["cve"])).write_text(cve_page(r, day, events, related=related_rows(r, pages)))
+    print(f"wrote {out / 'edge-fixes.html'}, edge-fixes.csv and {len(pages)} CVE pages")
+
+
+EDGE_DESCRIPTION = ("Minimum fixed build per release branch for edge-appliance CVEs in CISA KEV, with fixes the vendor "
+                    "later declared incomplete. Sourced, archived daily.")
 
 
 def main(argv=None) -> int:

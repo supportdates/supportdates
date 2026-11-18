@@ -87,7 +87,7 @@ class ScanReportTest(unittest.TestCase):
         lines = support_gap(rows, "2032-01")
         self.assertEqual(lines[0], "shortest published software support: ESP-IDF 5.2, end 2026-08, 65 months before 2032-01")
         self.assertEqual(lines[1], "2 of 2 dated software lines end before 2032-01")
-        self.assertIn("asknau.com", lines[2])
+        self.assertEqual(len(lines), 2)               # no service link (the priced services were dropped)
         self.assertEqual(support_gap(rows[:1], "2029-01"),
                          ["all 1 dated software lines reach 2029-01; shortest: Zephyr 3.7 LTS, end 2029-07-27"])
         self.assertIn("no dated software line", support_gap(rows[2:], "2032-01")[0])

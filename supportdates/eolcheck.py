@@ -284,9 +284,6 @@ def report(findings: list[Finding], records: list[Record], today: date) -> tuple
     return lines, months
 
 
-PACK_URL = "https://asknau.com/en/services/#embedded-linux-lifecycle-and-cra-readiness"
-
-
 def support_gap(rows: list[Row], support_end: str) -> list[str]:
     """The shortest published software support end against the support end the user plans to declare. Modules are
     left out: hardware availability is not a software support period."""
@@ -301,8 +298,7 @@ def support_gap(rows: list[Row], support_end: str) -> list[str]:
     if gap >= 0:
         return [f"all {len(dated)} dated software lines reach {support_end}; shortest: {name}, end {row.record.eol}"]
     return [f"shortest published software support: {name}, end {row.record.eol}, {-gap} months before {support_end}",
-            f"{short} of {len(dated)} dated software lines end before {support_end}",
-            f"sourced evidence pack for one product (dated history, timestamped proofs): {PACK_URL}"]
+            f"{short} of {len(dated)} dated software lines end before {support_end}"]
 
 
 def newer_lines(rows: list[Row], records: list[Record], today: date) -> list[Record]:

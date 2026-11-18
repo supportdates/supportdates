@@ -6,7 +6,9 @@ PRODUCT.json: {"product", "placed_on_market": "YYYY-MM", "declared_support_end":
 candidate), "platform": [{"what", "component", "line"}] (dataset lines named exactly, e.g. "Toradex BSP" / "BSP 7"),
 "manual": [{"what", "component", "line", "eol", "scope", "source", "evidence", "checked"}] (checked by hand),
 "later_manual": [{"component", "line", "eol", "source", "evidence", "checked"}] (later options checked by hand),
-"notes": ["..."] (the engineer's reading of the facts)}.
+"notes": ["..."] (the engineer's reading of the facts),
+"update_history": [{"what", "component", "line", "source", "checked", "updates": ["YYYY-MM-DD", ...], "evidence"}]
+(dated public updates of a key component, checked by hand; CRA recital 34 "security updates history")}.
 SBOM_OR_DIR: a CycloneDX/SPDX file, or a directory of SPDX documents. Yocto (create-spdx): one component per recipe
 that has a package installed in the image; recipe-* documents alone would also list recipes that are only built.
 Writes DIR/evidence-pack.md, DIR/components.csv (every SBOM component, FDA addendum columns) and DIR/proof/
@@ -66,6 +68,16 @@ def dataset_facts(product: dict, entries: list[dict], records: list[Record], sna
 def manual_facts(product: dict) -> list[Fact]:
     return [Fact(m["what"], m["component"], m["line"], m.get("eol", ""), "as checked by hand", m["scope"],
                  m["source"], m["evidence"], f"checked by hand {m['checked']}") for m in product.get("manual", [])]
+
+
+def update_summary(item: dict, today: date) -> dict:
+    """Dated public updates of one component -> count in the last 12 months, longest gap, days since the last."""
+    days = sorted({date.fromisoformat(d) for d in item.get("updates", [])})
+    if not days:
+        return {"last": "", "in_12_months": 0, "longest_gap": None, "since_last": None}
+    gaps = [(b - a).days for a, b in zip(days, days[1:])] + [(today - days[-1]).days]
+    return {"last": days[-1].isoformat(), "in_12_months": sum(1 for d in days if (today - d).days <= 365),
+            "longest_gap": max(gaps), "since_last": (today - days[-1]).days}
 
 
 def months_to(eol: str, end: str) -> int | None:
@@ -179,10 +191,28 @@ def render(product: dict, facts: list[Fact], events: list[dict], first_seen: dic
     out += [f"| {r.component} | {r.line} | {r.eol} | [source]({r.source}) |" for r in later]
     out += [f"| {m['component']} | {m['line']} | {m['eol']} | [source]({m['source']}) (checked by hand {m['checked']}: "
             f"\"{m['evidence']}\") |" for m in product.get("later_manual", [])]
+    section = 5
+    if product.get("update_history"):
+        out += ["", f"## {section}. Security-updates history of key components (CRA recital 34)", "",
+                "Recital 34 names \"checking its security updates history\" as one way to verify a component. Dates of "
+                "public updates as observed in the vendor's public sources; the vendor may also ship updates through "
+                "other channels. \"Longest gap\" includes the time since the last update.", "",
+                "| In the product | Public source | Last public update | Updates in last 12 months | Longest gap (all listed dates) | Checked |",
+                "|---|---|---|---|---|---|"]
+        for item in product["update_history"]:
+            u = update_summary(item, today)
+            out.append(f"| {item['what']} | [{item['component']} {item['line']}]({item['source']}) | "
+                       f"{u['last'] or 'none found'} ({u['since_last']} days ago) | {u['in_12_months']} | "
+                       f"{u['longest_gap']} days | by hand {item['checked']} |")
+        out += ["", "Evidence as observed:", ""]
+        out += [f"- **{i['component']} {i['line']}** (checked by hand {i['checked']}): {i['evidence']}"
+                for i in product["update_history"]]
+        section += 1
     if product.get("notes"):
-        out += ["", "## 5. Reading notes (engineer's notes, not vendor statements)", ""]
+        out += ["", f"## {section}. Reading notes (engineer's notes, not vendor statements)", ""]
         out += [f"- {n}" for n in product["notes"]]
-    out += ["", f"## {6 if product.get('notes') else 5}. Proof that these values were published on these dates", "",
+        section += 1
+    out += ["", f"## {section}. Proof that these values were published on these dates", "",
             f"- `proof/{proof['snapshot_name']}`: the full dataset snapshot of {proof['day']}, "
             f"sha256 `{proof['snapshot_sha256']}`.",
             f"- `proof/{proof['manifest_name']}`: the proof manifest. It contains that snapshot hash and the hash "

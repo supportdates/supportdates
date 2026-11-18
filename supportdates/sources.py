@@ -1032,3 +1032,56 @@ def parse_beckhoff_service(page: str, component: str, source: str) -> list[Recor
                           f"{cells[0]}: discontinued (end of delivery) {cells[at]}"
                           + (f"; status '{status}'" if status else "") + (f"; successor named by Beckhoff: {successor}" if successor else "")))
     return out
+
+
+AMD_XCN23009_URL = "https://docs.amd.com/api/khub/documents/dMlH3aggJHJ3QKcIaJLsCg/content"   # XCN23009 PDF
+DIGI_RABBIT_SBC_URL = "https://mm.digikey.com/Volume0/opasdata/d220001/medias/docus/6452/PCN240826-10.pdf"
+
+
+def _comma_date(text: str) -> str:
+    """'June 29th, 2024' / 'December 28th , 2024' / 'January 30, 2025' -> ISO date ('' if unparsable)."""
+    return _long_date(re.sub(r"\s*,", "", text))
+
+
+def parse_amd_pdn(text: str, source: str = AMD_XCN23009_URL) -> list[Record]:
+    """AMD/Xilinx product discontinuation notice (pdftotext -layout; -raw interleaves the two-column part tables):
+    one notice per 'Table N: <family> Products Affected'; released = notice revision date, eol = final deliveries
+    (LTS); LTB, RMA end and part count in evidence."""
+    flat = re.sub(r"\s+,", ",", re.sub(r"\s+", " ", text))   # pdftotext writes 'June 29th , 2024'
+    head = re.search(r"(XCN\d+) \((v[\d.]+)\) ([A-Z][a-z]+ \d{1,2}, \d{4})", flat)
+    ltb = re.search(r"Final orders \(LTB\) will be accepted until ([A-Z][a-z]+ \d{1,2}\w* ?, \d{4})", flat)
+    lts = re.search(r"Final deliveries \(LTS\) must occur on or before ([A-Z][a-z]+ \d{1,2}\w* ?, \d{4})", flat)
+    rma = re.search(r"will be accepted until ([A-Z][a-z]+ \d{1,2}\w* ?, \d{4})", flat.split("Return Material", 1)[-1])
+    if not (head and lts):
+        return []
+    parts: dict[str, set] = {}
+    for family, body in re.findall(r"Table \d+: (.+?) Products Affected(?: \(Continued\))?(.*?)(?=Table \d+:|Key Dates)", flat):
+        family = re.sub(r"(Spartan)(\d)", r"\1 \2", family.strip())
+        parts.setdefault(family, set()).update(re.findall(r"\bX[CA][0-9A-Z]+-[A-Z0-9]+\b", body))
+    no_repl = "No direct replacement" in flat
+    return [Record("AMD discontinuation notice", f"{head.group(1)} {family}", _comma_date(head.group(3)),
+                   _comma_date(lts.group(1)), "notice", source,
+                   f"{head.group(1)} ({head.group(2)}): {family}, {len(pns)} part numbers; final orders (LTB) "
+                   f"{ltb.group(1) if ltb else 'n/a'}, final deliveries (LTS) {lts.group(1)}"
+                   + (f", RMA until {rma.group(1)}" if rma else "") + ("; 'No direct replacement'" if no_repl else ""))
+            for family, pns in parts.items()]
+
+
+def parse_digi_eol_notice(text: str, source: str = DIGI_RABBIT_SBC_URL) -> list[Record]:
+    """Digi International product end-of-life notification (pdftotext -raw): one notice; released = notice date,
+    eol = last time shipments (LTS); LTB, replacement statement and affected part count in evidence."""
+    flat = re.sub(r"\s+", " ", text)
+    nid = re.search(r"Notice #(\d{6}-\d{2})", flat)
+    when = re.search(r"Notification Date ([A-Z][a-z]+ \d{1,2}, \d{4})", flat)
+    product = re.search(r"Date [A-Z][a-z]+ \d{1,2}, \d{4} Product (.+?) Reason for Change", flat)
+    ltb = re.search(r"Last Time Buy \(LTB\) orders must be received no later than ([A-Z][a-z]+ \d{1,2}, \d{4})", flat)
+    lts = re.search(r"Last Time Shipments \(LTS\) for allocated and confirmed orders is ([A-Z][a-z]+ \d{1,2}, \d{4})", flat)
+    if not (nid and lts):
+        return []
+    pns = set(re.findall(r"− ([\d]+(?:-[\d]+)+) - ", flat))
+    replacement = re.search(r"Replacement Products (None)\.", flat)
+    return [Record("Digi EOL notice", f"{nid.group(1)} {product.group(1) if product else ''}".strip(),
+                   _comma_date(when.group(1)) if when else "", _comma_date(lts.group(1)), "notice", source,
+                   f"{product.group(1) if product else 'Products'}: end of life, {len(pns)} part numbers; LTB "
+                   f"{ltb.group(1) if ltb else 'n/a'}, LTS {lts.group(1)}"
+                   + ("; replacement products: none" if replacement else ""))]

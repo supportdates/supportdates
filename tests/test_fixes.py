@@ -144,3 +144,146 @@ class EdgePageTest(unittest.TestCase):
         live = edge_page("2026-11-05", recs, kev, [], {"checkout_edge_alerts": "https://pay.example/edge"})
         self.assertIn("https://pay.example/edge", live)
         self.assertEqual(records_csv(recs).splitlines()[0], "vendor,cve,branch,fixed_in,status,superseded,published,advisory")
+
+
+class CvePagesAndSignup(unittest.TestCase):
+    def setUp(self):
+        from supportdates.fixes import edge_kev, edge_rows
+        kev = edge_kev(json.dumps({"vulnerabilities": [
+            {"vendorProject": "MikroTik", "product": "RouterOS", "cveID": "CVE-2099-2", "dateAdded": "2026-09-10"},
+            {"vendorProject": "Cisco", "product": "ASA", "cveID": "CVE-2099-3", "dateAdded": "2026-09-11"}]}))
+        self.recs = [Fix("MikroTik", "CVE-2099-2", "7.24", "7.24.3", "fixed", "7.24.2", "https://a", "2026-09-03", "q")]
+        self.kev = kev
+        self.rows = edge_rows(self.recs, kev)
+
+    def test_cve_page_content_and_name(self):
+        from supportdates.fixes import cve_page, cve_page_name
+        row = next(r for r in self.rows if r["cve"] == "CVE-2099-2")
+        events = [{"day": "2026-11-01", "cve": "CVE-2099-2", "branch": "7.24", "change": "fix superseded",
+                   "old": "7.24.2", "new": "7.24.3"},
+                  {"day": "2026-11-02", "cve": "CVE-2099-9", "branch": "7.25", "change": "added", "fixed_in": "7.25.1"}]
+        page = cve_page(row, "2026-11-10", events, {"alerts_form_action": "ALERTS_FORM_ACTION", "services_contact": "x@y"})
+        self.assertEqual(cve_page_name("CVE-2099-2"), "cve-2099-2-fixed-builds.html")
+        self.assertIn("<title>CVE-2099-2 (MikroTik RouterOS): fixed builds per branch</title>", page)
+        self.assertIn("7.24.2 → <strong>7.24.3</strong>", page)                   # superseded fix shown
+        self.assertIn("fix superseded", page)
+        self.assertNotIn("7.25.1", page)                                          # other CVEs' events left out
+        self.assertIn("mailto:x@y", page)                                         # form backend not live yet
+        self.assertNotIn("<form", page)
+
+    def test_edge_page_links_own_pages_only_for_cves_with_data(self):
+        from supportdates.fixes import edge_page
+        page = edge_page("2026-11-10", self.recs, self.kev, [], {})
+        self.assertIn("href='cve-2099-2-fixed-builds.html'", page)
+        self.assertIn("CVERecord?id=CVE-2099-3", page)                             # no data: external record only
+        self.assertNotIn("cve-2099-3-fixed-builds.html", page)
+
+    def test_related_pages_same_vendor_newest_first(self):
+        from supportdates.fixes import cve_page, related_rows
+        rows = [{"cve": c, "vendorProject": v, "product": "P", "dateAdded": d}
+                for c, v, d in (("CVE-1", "Ivanti", "2026-01-01"), ("CVE-2", "Ivanti", "2026-03-01"),
+                                ("CVE-3", "Citrix", "2026-02-01"), ("CVE-4", "Ivanti", "2026-02-01"))]
+        self.assertEqual([r["cve"] for r in related_rows(rows[0], rows)], ["CVE-2", "CVE-4"])
+        self.assertEqual(related_rows(rows[2], rows), [])
+        row = next(r for r in self.rows if r["cve"] == "CVE-2099-2")
+        other = {**row, "cve": "CVE-2099-7", "dateAdded": "2026-10-01"}
+        page = cve_page(row, "2026-11-10", [], {}, related=[other])
+        self.assertIn("Other exploited MikroTik CVEs", page)
+        self.assertIn("href='cve-2099-7-fixed-builds.html'", page)
+        self.assertNotIn("Other exploited", cve_page(row, "2026-11-10", [], {}))
+
+    def test_no_page_without_a_fixed_build(self):
+        from supportdates.fixes import edge_rows, has_cve_page
+        recs = [Fix("Fortinet", "CVE-2099-2", "FortiOS 7.4", "", "no fixed build stated", "", "u", "", "")]
+        self.assertFalse(has_cve_page(edge_rows(recs, self.kev)[1]))
+
+    def test_signup_form_when_backend_configured(self):
+        from supportdates.fixes import edge_offer
+        form = edge_offer({"alerts_form_action": "signup.php", "privacy_url": "https://p"}, "x.html")
+        self.assertIn('action="signup.php"', form)
+        self.assertIn('name=list value="edge-fixes"', form)
+        self.assertIn('name=page value="x.html"', form)
+        self.assertIn("name=website", form)                                       # honeypot
+        self.assertIn("name=consent required", form)
+        both = edge_offer({"alerts_form_action": "signup.php", "checkout_edge_alerts": "https://pay"}, "x.html")
+        self.assertIn("Reserve a founding place", both)
+        self.assertEqual(both.count("Fleet alerts"), 1)
+
+    def test_write_site_and_sitemap(self):
+        import tempfile
+        from pathlib import Path
+        from supportdates.fixes import write_site
+        with tempfile.TemporaryDirectory() as d:
+            write_site(Path(d), "2026-11-10", self.recs, self.kev, [])
+            names = sorted(p.name for p in Path(d).iterdir())
+        self.assertEqual(names, ["cve-2099-2-fixed-builds.html", "edge-fixes.csv", "edge-fixes.html"])
+
+
+class FortinetAdvisoryFallback(unittest.TestCase):
+    CVE_DOC = json.dumps({"cveMetadata": {"cveId": "CVE-2099-7", "datePublished": "2026-01-27T00:00:00"},
+                          "containers": {"cna": {"affected": [{"product": "FortiOS", "versions": [
+                              {"version": "7.4.0", "lessThanOrEqual": "7.4.10", "status": "affected",
+                               "versionType": "semver"}]}],
+                              "references": [{"url": "https://fortiguard.fortinet.com/psirt/FG-IR-99-001"},
+                                             {"url": "https://example.com/blog"}]}}})
+    PAGE = "<a href='https://filestore.fortinet.com/fortiguard/psirt/csaf_x-y_fg-ir-99-001.json'>CSAF</a>"
+    CSAF = json.dumps({"document": {"tracking": {"initial_release_date": "2026-01-27T00:00:00"}},
+                       "vulnerabilities": [{"cve": "CVE-2099-7", "remediations": [
+                           {"category": "vendor_fix", "details": "FortiOS 7.4: Upgrade to 7.4.11 or above"}]}]})
+
+    def test_links(self):
+        from supportdates.fixes import csaf_link, fortiguard_advisories
+        self.assertEqual(fortiguard_advisories(self.CVE_DOC), ["https://fortiguard.fortinet.com/psirt/FG-IR-99-001"])
+        self.assertTrue(csaf_link(self.PAGE).endswith("csaf_x-y_fg-ir-99-001.json"))
+        self.assertIsNone(csaf_link("<html>no link</html>"))
+
+    def test_follow_to_csaf(self):
+        from supportdates.fixes import fortinet_from_advisory
+        docs = {"https://fortiguard.fortinet.com/psirt/FG-IR-99-001": self.PAGE,
+                "https://filestore.fortinet.com/fortiguard/psirt/csaf_x-y_fg-ir-99-001.json": self.CSAF}
+        hashes, raw, errors = {}, {}, []
+        got = fortinet_from_advisory(self.CVE_DOC, "CVE-2099-7", docs.__getitem__, lambda s: None, hashes, raw, errors)
+        self.assertEqual([(f.branch, f.fixed_in, f.status) for f in got], [("FortiOS 7.4", "7.4.11", "fixed")])
+        self.assertEqual(errors, [])
+        self.assertEqual(len(hashes), 1)                                          # CSAF document hashed as evidence
+
+    def test_source_switch_is_one_event(self):
+        from supportdates.fixes import _event_text
+        old = [Fix("Fortinet", "CVE-2099-7", "FortiOS 7.4", "", "no fixed build stated", "",
+                   "https://cveawg.mitre.org/api/cve/CVE-2099-7", "", "")]
+        new = [Fix("Fortinet", "CVE-2099-7", "FortiOS 7.4", "7.4.11", "fixed", "", "https://f/csaf.json", "", "")]
+        ev = diff(old, new)
+        self.assertEqual([x["change"] for x in ev], ["source changed"])
+        self.assertIn("not a vendor change", _event_text(ev[0]))
+        same = [Fix("Fortinet", "CVE-2099-7", "FortiOS 7.4", "7.4.12", "fixed", "", "https://f/csaf.json", "", "")]
+        self.assertEqual([x["change"] for x in diff(new, same)], ["fix superseded"])   # same source: real change
+
+
+class FixListSummary(unittest.TestCase):
+    def test_no_fix_and_not_affected_are_one_line_each(self):
+        from supportdates.fixes import _fix_list
+        api = "https://cveawg.mitre.org/api/cve/CVE-2099-5"
+        fixes = [Fix("Fortinet", "CVE-2099-5", f"FortiOS 7.{n}", "", "no fixed build stated", "", api, "",
+                     f"CNA record: affected 7.{n}.0 through 7.{n}.9") for n in (0, 2, 4)]
+        fixes += [Fix("Fortinet", "CVE-2099-5", "FortiProxy 7.0", "7.0.21", "fixed", "", "https://f/c.json", "", ""),
+                  Fix("Fortinet", "CVE-2099-5", "FortiOS 6.4", "", "not affected", "", "https://f/c.json", "", ""),
+                  Fix("Fortinet", "CVE-2099-5", "FortiWeb 8.0", "", "not affected", "", "https://f/c.json", "", "")]
+        out = _fix_list(fixes)
+        self.assertEqual(out.count("<li"), 3)
+        self.assertIn("No fixed build stated for FortiOS 7.0, 7.2, 7.4", out)
+        self.assertIn("affected 7.0.0 through 7.0.9", out)
+        self.assertIn("https://www.cve.org/CVERecord?id=CVE-2099-5", out)          # readable page, not the API JSON
+        self.assertNotIn("cveawg", out)
+        self.assertIn("Not affected: FortiOS 6.4; FortiWeb 8.0", out)
+        self.assertIn("<strong>7.0.21</strong>", out)
+
+
+class SignupSpamRules(unittest.TestCase):
+    def test_spam_rules_run_before_saving(self):
+        from supportdates.cli import SIGNUP_PHP
+        spam, save = SIGNUP_PHP.index("// spam rules"), SIGNUP_PHP.index('$file = "$dir/signups.php"')
+        self.assertLess(spam, save)                       # a dropped post never reaches the sign-up file
+        self.assertIn("https?://", SIGNUP_PHP)            # links in the watch list
+        self.assertIn("HTTP_ORIGIN", SIGNUP_PHP)          # posts from other sites
+        self.assertIn("dropped.log", SIGNUP_PHP)          # counted by day, nothing personal stored
+        self.assertLess(SIGNUP_PHP.index("honeypot"), spam)

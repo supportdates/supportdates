@@ -16,7 +16,7 @@ from supportdates.sources import (Record, espidf_policy_months, freertos_lts_bra
                                   parse_ncs_release_notes, ncs_major_releases,
                                   parse_jetson_lifecycle, parse_toradex_bsp_lifecycle,
                                   parse_jci_eos, parse_ignition_lts, parse_tridium_n5_faq,
-                                  parse_nuvoton_plp, parse_beckhoff_service, parse_openssl, parse_python, parse_nodejs, parse_containerd, parse_qt, parse_mender, parse_moby)
+                                  parse_nuvoton_plp, parse_beckhoff_service, parse_amd_pdn, parse_digi_eol_notice, parse_openssl, parse_python, parse_nodejs, parse_containerd, parse_qt, parse_mender, parse_moby)
 from supportdates.store import collapse_new_sources, diff, document_changes
 
 ZEPHYR = """    * - `Zephyr 4.3.0`_
@@ -702,12 +702,13 @@ class CarryOverPrefixTest(unittest.TestCase):
 class LandingSectionsTest(unittest.TestCase):
     def test_services_and_bms_page(self):
         svc = services_section(LIVE_CONFIG)
-        self.assertIn(SITE_CONFIG["services_url"], svc)
-        self.assertNotIn("€", svc)                     # prices live only on asknau.com
-        self.assertNotIn("business days", svc)        # no SLA promise
+        self.assertIn("freelance", svc)
         self.assertIn("mailto:hello@example.com", svc)
-        self.assertIn("example.com/sample", svc)
-        self.assertNotIn("compliant", svc.lower())
+        self.assertNotIn(SITE_CONFIG["services_url"], svc)   # the priced services were dropped on 2026-11-12
+        self.assertNotIn("example.com/sample", svc)
+        for word in ("€", "business days", "compliant", "assessment", "retainer"):
+            self.assertNotIn(word, svc.lower())               # no prices, promises or service offers
+        self.assertEqual(services_section({**LIVE_CONFIG, "services_contact": "SERVICES_CONTACT"}), "")
         recs = [Record("Tridium Niagara", "Niagara 4.15 LTS", "", "2028-09", "derived", "t", "e"),
                 Record("Zephyr", "3.7 LTS", "", "2029-07", "official", "z", "e")]
         page = bms_page(recs, LIVE_CONFIG)
@@ -776,6 +777,48 @@ class BeckhoffTest(unittest.TestCase):
         self.assertEqual(recs["C3330-0070"].eol, "2023-01-31")
         self.assertIn("status 'Service phase'; successor named by Beckhoff: CP22xx", recs["C3330-0070"].evidence)
         self.assertIn("end of delivery", recs["C3320-0070"].evidence)
+
+
+class AmdPdnTest(unittest.TestCase):
+    TEXT = ("XCN23009 (v1.1) January 29, 2024     Product Discontinuation Notice\n"
+            "Table 1: XC9500XL Products Affected\n Part Number   Replacement Part   Part Number   Replacement Part\n"
+            " XA9536XL-VQG44   No direct replacement   XC9572XL-TQ100   No direct replacement\n"
+            "Table 2: CoolRunner II Products Affected\n XC2C64A-VQ44   No direct replacement\n"
+            "Table 2: CoolRunner II Products Affected (Continued)\n XC2C64A-VQ44   No direct replacement\n"
+            " XA2C32A-VQG44   No direct replacement\n"
+            "Table 3: Spartan3, 3A Products Affected (Continued)\n XC3S50A-TQ144   No direct replacement\n"
+            "Key Dates and Ordering Information\n"
+            "  •   Final orders (LTB) will be accepted until June 29th , 2024, subject to material availability.\n"
+            "  •   Final deliveries (LTS) must occur on or before December 28th , 2024.\n"
+            "  •   Return Material Authorizations (RMA) for replacement devices due to quality issues will be accepted until\n"
+            "      June 27th , 2025.\n")
+
+    def test_one_notice_per_family_with_continued_tables_merged(self):
+        recs = {r.line: r for r in parse_amd_pdn(self.TEXT, "u")}
+        self.assertEqual(sorted(recs), ["XCN23009 CoolRunner II", "XCN23009 Spartan 3, 3A", "XCN23009 XC9500XL"])
+        r = recs["XCN23009 CoolRunner II"]
+        self.assertEqual((r.released, r.eol, r.kind), ("2024-01-29", "2024-12-28", "notice"))
+        self.assertIn("2 part numbers; final orders (LTB) June 29th, 2024", r.evidence)
+        self.assertIn("RMA until June 27th, 2025; 'No direct replacement'", r.evidence)
+
+    def test_missing_dates_give_no_records(self):
+        self.assertEqual(parse_amd_pdn(self.TEXT.split("Key Dates")[0], "u"), [])
+
+
+class DigiEolNoticeTest(unittest.TestCase):
+    TEXT = ("Notice #240826-10\nProduct End of Life Notification Date\nOctober 30, 2024\nProduct Rabbit SBC\n"
+            "Reason for Change\nAffected Part Numbers − 101-1279 - BL4S100 STANDARD ENCLOSURE\n"
+            "− 20-101-0030 - BL1600,Programmable Controller\n− 20-101-0030 - BL1600,Programmable Controller\n"
+            "Replacement Products None.\nLast Time Buy Last Time Buy (LTB) orders must be received no later than "
+            "January 30, 2025.\nLast Time Shipments (LTS) for allocated and confirmed orders is December\n15, 2025.\n"
+            "EOL Terms and\n− All LTB Purchase Orders (PO) are non-cancelable\n")
+
+    def test_notice_fields(self):
+        [r] = parse_digi_eol_notice(self.TEXT, "u")
+        self.assertEqual((r.component, r.line, r.released, r.eol), ("Digi EOL notice", "240826-10 Rabbit SBC",
+                                                                    "2024-10-30", "2025-12-15"))
+        self.assertIn("2 part numbers; LTB January 30, 2025, LTS December 15, 2025; replacement products: none",
+                      r.evidence)
 
 
 class SuffixRenameTest(unittest.TestCase):

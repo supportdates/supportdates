@@ -12,4 +12,3 @@ Open an issue with the record, the source URL and what the source says. Correcti
 ## Rules
 - Facts with sources only: no rankings, scores or judgements of vendors.
 - Standard library only; `make test` must pass.
-- AI-assisted changes are marked in the commit message (`Co-Authored-By:` line naming the model).
